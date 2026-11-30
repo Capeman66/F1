@@ -19,6 +19,20 @@ const db = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
   ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
   : null;
 
+const authClient = SUPABASE_URL && SUPABASE_ANON_KEY
+  ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false
+      }
+    })
+  : null;
+
+// Intern adres: spelers hoeven dit nooit in te vullen.
+function usernameToEmail(username) {
+  return username.toLowerCase() + "@accounts.gridlinegp.invalid";
+}
+
 function requireDatabase(req, res, next) {
   if (!db) {
     return res.status(503).json({
@@ -59,6 +73,190 @@ app.get("/config", (req, res) => {
   });
 });
 
+/* ---------------- USERNAME REGISTRATION ---------------- */
+
+app.post("/api/register", requireDatabase, async (req, res) => {
+  try {
+    if (!authClient) {
+      return res.status(503).json({
+        error: "Supabase Auth is niet ingesteld."
+      });
+    }
+
+    const username = String(req.body?.username || "").trim();
+    const password = String(req.body?.password || "");
+
+    if (!/^[a-zA-Z0-9_-]{3,16}$/.test(username)) {
+      return res.status(400).json({
+        error: "Gebruikersnaam moet 3 tot 16 tekens bevatten. Gebruik letters, cijfers, _ of -."
+      });
+    }
+
+    if (password.length < 8) {
+      return res.status(400).json({
+        error: "Je wachtwoord moet minstens 8 tekens lang zijn."
+      });
+    }
+
+    const normalizedUsername = username.toLowerCase();
+    const internalEmail = usernameToEmail(normalizedUsername);
+
+    // Controleer of de gebruikersnaam al bestaat.
+    const { data: existing, error: lookupError } = await db
+      .from("profiles")
+      .select("id")
+      .ilike("username", normalizedUsername)
+      .maybeSingle();
+
+    if (lookupError) {
+      console.error("Username lookup:", lookupError.message);
+      return res.status(500).json({
+        error: "Gebruikersnaam controleren is niet gelukt."
+      });
+    }
+
+    if (existing) {
+      return res.status(409).json({
+        error: "Deze gebruikersnaam is al bezet."
+      });
+    }
+
+    // Maak een Supabase-account met een automatisch intern adres.
+    const { data: created, error: createError } =
+      await db.auth.admin.createUser({
+        email: internalEmail,
+        password,
+        email_confirm: true,
+        user_metadata: {
+          username: username
+        }
+      });
+
+    if (createError) {
+      console.error("Account creation:", createError.message);
+
+      return res.status(400).json({
+        error: "Account aanmaken is niet gelukt. Probeer een andere gebruikersnaam."
+      });
+    }
+
+    // Maak het spelersprofiel aan.
+    const { error: profileError } = await db
+      .from("profiles")
+      .insert({
+        id: created.user.id,
+        username: username,
+        coins: 500,
+        xp: 0,
+        level: 1
+      });
+
+    if (profileError) {
+      await db.auth.admin.deleteUser(created.user.id);
+
+      console.error("Profile creation:", profileError.message);
+
+      return res.status(409).json({
+        error: "Deze gebruikersnaam is al bezet of het profiel kon niet worden aangemaakt."
+      });
+    }
+
+    // Log de speler automatisch in.
+    const { data: login, error: loginError } =
+      await authClient.auth.signInWithPassword({
+        email: internalEmail,
+        password
+      });
+
+    if (loginError || !login.session) {
+      return res.status(500).json({
+        error: "Account gemaakt, maar automatisch inloggen is mislukt. Probeer opnieuw in te loggen."
+      });
+    }
+
+    res.json({
+      success: true,
+      session: login.session
+    });
+
+  } catch (error) {
+    console.error("Register:", error);
+
+    res.status(500).json({
+      error: "Er ging iets mis bij het registreren."
+    });
+  }
+});
+
+/* ---------------- USERNAME LOGIN ---------------- */
+
+app.post("/api/login", requireDatabase, async (req, res) => {
+  try {
+    if (!authClient) {
+      return res.status(503).json({
+        error: "Supabase Auth is niet ingesteld."
+      });
+    }
+
+    const username = String(req.body?.username || "").trim();
+    const password = String(req.body?.password || "");
+
+    if (!/^[a-zA-Z0-9_-]{3,16}$/.test(username) || !password) {
+      return res.status(400).json({
+        error: "Vul je gebruikersnaam en wachtwoord in."
+      });
+    }
+
+    // Zoek het profiel op basis van de gebruikersnaam.
+    const { data: profileData, error: profileError } = await db
+      .from("profiles")
+      .select("id")
+      .ilike("username", username.toLowerCase())
+      .maybeSingle();
+
+    if (profileError || !profileData) {
+      return res.status(401).json({
+        error: "Gebruikersnaam of wachtwoord is onjuist."
+      });
+    }
+
+    // Zoek het bijbehorende Supabase-account.
+    const { data: userData, error: userError } =
+      await db.auth.admin.getUserById(profileData.id);
+
+    if (userError || !userData.user?.email) {
+      return res.status(401).json({
+        error: "Gebruikersnaam of wachtwoord is onjuist."
+      });
+    }
+
+    // Dit werkt ook voor bestaande accounts die vroeger een e-mailadres gebruikten.
+    const { data, error } =
+      await authClient.auth.signInWithPassword({
+        email: userData.user.email,
+        password
+      });
+
+    if (error || !data.session) {
+      return res.status(401).json({
+        error: "Gebruikersnaam of wachtwoord is onjuist."
+      });
+    }
+
+    res.json({
+      success: true,
+      session: data.session
+    });
+
+  } catch (error) {
+    console.error("Login:", error);
+
+    res.status(500).json({
+      error: "Inloggen is niet gelukt."
+    });
+  }
+});
+
 /* ---------------- API: PROFILE ---------------- */
 
 app.get("/api/profile", requireDatabase, authenticate, async (req, res) => {
@@ -73,7 +271,6 @@ app.get("/api/profile", requireDatabase, authenticate, async (req, res) => {
   if (!data) {
     const username = (
       req.user.user_metadata?.username ||
-      req.user.email?.split("@")[0] ||
       "Racer"
     ).slice(0, 16);
 
@@ -99,6 +296,7 @@ app.get("/api/profile", requireDatabase, authenticate, async (req, res) => {
 
 app.post("/api/results", requireDatabase, authenticate, async (req, res) => {
   const body = req.body || {};
+
   const allowedTracks = [
     "Spa-Francorchamps", "Zolder", "Silverstone", "Monza",
     "Suzuka", "Baku", "COTA", "Sepang", "Las Vegas", "Singapore"
@@ -266,6 +464,7 @@ body{margin:0;background:#080d16;color:white;font-family:Arial,sans-serif;overfl
 button,input,select{font:inherit}
 button{cursor:pointer;border:0;border-radius:6px;padding:12px 18px;background:#ed303b;color:white;font-weight:bold}
 button:hover{background:#ff525b}
+button:disabled{opacity:.6;cursor:wait}
 input,select{padding:12px;background:#1c2b40;color:white;border:1px solid #40516a;border-radius:6px;width:100%;margin:5px 0}
 #three{position:fixed;inset:0;z-index:0}
 #ui{position:fixed;inset:0;z-index:2;pointer-events:none}
@@ -318,12 +517,12 @@ input,select{padding:12px;background:#1c2b40;color:white;border:1px solid #40516
   <div class="logo">GRIDLINE <span>GP</span></div>
   <div class="kicker">ONLINE RACING CHAMPIONSHIP</div>
   <h2 id="authTitle">WELCOME BACK</h2>
-  <input id="email" type="email" placeholder="E-mailadres">
-  <input id="password" type="password" placeholder="Wachtwoord">
-  <input id="username" maxlength="16" placeholder="Coureursnaam (bij registreren)" style="display:none">
+  <input id="username" maxlength="16" autocomplete="username" placeholder="Gebruikersnaam">
+  <input id="password" type="password" autocomplete="current-password" placeholder="Wachtwoord">
   <button id="authButton" style="width:100%;margin-top:10px">LOGIN</button>
   <button id="switchAuth" class="menuButton">Nog geen account? Registreren</button>
   <div id="authInfo" class="small"></div>
+  <p class="small">Je hebt geen e-mailadres nodig.</p>
  </div>
 </div>
 
@@ -460,53 +659,99 @@ async function init(){
 function setupAuth(){
  $("switchAuth").onclick=()=>{
   registerMode=!registerMode;
-  $("username").style.display=registerMode?"block":"none";
-  $("authTitle").textContent=registerMode?"CREATE ACCOUNT":"WELCOME BACK";
-  $("authButton").textContent=registerMode?"REGISTER":"LOGIN";
-  $("switchAuth").textContent=registerMode?"Already have an account? Login":"Nog geen account? Registreren";
+
+  $("authTitle").textContent=registerMode
+   ?"CREATE ACCOUNT"
+   :"WELCOME BACK";
+
+  $("authButton").textContent=registerMode
+   ?"REGISTER"
+   :"LOGIN";
+
+  $("switchAuth").textContent=registerMode
+   ?"Already have an account? Login"
+   :"Nog geen account? Registreren";
+
+  $("password").placeholder=registerMode
+   ?"Wachtwoord (minimaal 8 tekens)"
+   :"Wachtwoord";
+
+  $("password").autocomplete=registerMode
+   ?"new-password"
+   :"current-password";
+
   $("authInfo").textContent="";
  };
+
  $("authButton").onclick=async()=>{
   if(!supabase){
    $("authInfo").textContent="Supabase is nog niet ingesteld. Controleer Render Environment Variables.";
    return;
   }
-  const email=$("email").value.trim();
+
+  const username=$("username").value.trim();
   const password=$("password").value;
-  const username=$("username").value.trim()||email.split("@")[0];
-  if(!email||password.length<6){
-   $("authInfo").textContent="Vul een e-mailadres en wachtwoord van minstens 6 tekens in.";
+
+  if(!/^[a-zA-Z0-9_-]{3,16}$/.test(username)){
+   $("authInfo").textContent="Gebruikersnaam moet 3 tot 16 tekens bevatten. Gebruik letters, cijfers, _ of -.";
    return;
   }
+
+  if(password.length<(registerMode?8:1)){
+   $("authInfo").textContent=registerMode
+    ?"Je wachtwoord moet minstens 8 tekens bevatten."
+    :"Vul je wachtwoord in.";
+   return;
+  }
+
   $("authButton").disabled=true;
   $("authInfo").textContent="Even geduld...";
-  let result;
-  if(registerMode){
-   result=await supabase.auth.signUp({
-    email,password,
-    options:{data:{username:username.slice(0,16)}}
+
+  try{
+   const response=await fetch(
+    registerMode?"/api/register":"/api/login",
+    {
+     method:"POST",
+     headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({username,password})
+    }
+   );
+
+   const result=await response.json();
+
+   if(!response.ok){
+    throw new Error(result.error||"Er ging iets mis.");
+   }
+
+   if(!result.session){
+    throw new Error("Geen geldige sessie ontvangen.");
+   }
+
+   const {data,error}=await supabase.auth.setSession({
+    access_token:result.session.access_token,
+    refresh_token:result.session.refresh_token
    });
-  }else{
-   result=await supabase.auth.signInWithPassword({email,password});
+
+   if(error)throw error;
+
+   session=data.session;
+
+   await loadProfile();
+
+   $("login").style.display="none";
+   showLobby();
+
+  }catch(error){
+   $("authInfo").textContent=error.message;
+  }finally{
+   $("authButton").disabled=false;
   }
-  $("authButton").disabled=false;
-  if(result.error){
-   $("authInfo").textContent=result.error.message;
-   return;
-  }
-  if(registerMode&&!result.data.session){
-   $("authInfo").textContent="Controleer je e-mail om je account te bevestigen.";
-   return;
-  }
-  session=result.data.session;
-  await loadProfile();
-  $("login").style.display="none";
-  showLobby();
  };
 }
 
 async function api(path,options={}){
  if(!session)throw new Error("Log eerst in.");
+
  const response=await fetch(path,{
   ...options,
   headers:{
@@ -515,7 +760,9 @@ async function api(path,options={}){
    ...(options.headers||{})
   }
  });
+
  const data=await response.json();
+
  if(!response.ok)throw new Error(data.error||"Er ging iets mis.");
  return data;
 }
@@ -544,18 +791,23 @@ function setupThree(){
   renderer.dispose();
   renderer.domElement.remove();
  }
+
  scene=new THREE.Scene();
  scene.background=new THREE.Color(0x101b2c);
  scene.fog=new THREE.Fog(0x101b2c,35,150);
+
  camera=new THREE.PerspectiveCamera(55,innerWidth/innerHeight,.1,500);
+
  renderer=new THREE.WebGLRenderer({antialias:true});
  renderer.setSize(innerWidth,innerHeight);
  renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));
  renderer.shadowMap.enabled=true;
  renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+
  $("three").appendChild(renderer.domElement);
 
  scene.add(new THREE.HemisphereLight(0xc9e3ff,0x263244,2));
+
  const keyLight=new THREE.DirectionalLight(0xffffff,3);
  keyLight.position.set(5,12,8);
  keyLight.castShadow=true;
@@ -577,19 +829,22 @@ function setupThree(){
  ring.position.y=-.02;
  scene.add(ring);
 
- // Garage pylons and lights.
  for(let i=0;i<8;i++){
   const a=i/8*Math.PI*2;
+
   const pillar=new THREE.Mesh(
    new THREE.BoxGeometry(.8,8,.8),
    new THREE.MeshStandardMaterial({color:0x28394d,metalness:.5})
   );
+
   pillar.position.set(Math.cos(a)*19,4,Math.sin(a)*19);
   scene.add(pillar);
+
   const light=new THREE.PointLight(0x8bc7ff,35,28);
   light.position.set(Math.cos(a)*15,7,Math.sin(a)*15);
   scene.add(light);
  }
+
  camera.position.set(13,8,17);
  camera.lookAt(0,1,0);
  clock=new THREE.Clock();
@@ -600,6 +855,7 @@ function makeCar(color){
  const paint=new THREE.MeshStandardMaterial({color,metalness:.45,roughness:.28});
  const dark=new THREE.MeshStandardMaterial({color:0x11151c,metalness:.3});
  const rubber=new THREE.MeshStandardMaterial({color:0x08090b});
+
  function box(w,h,d,x,y,z,mat){
   const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat);
   m.position.set(x,y,z);
@@ -607,12 +863,14 @@ function makeCar(color){
   group.add(m);
   return m;
  }
+
  box(1.7,.45,4.2,0,.55,0,paint);
  box(.7,.25,2.1,0,.48,-2.8,paint);
  box(2.9,.18,.45,0,.62,2.5,dark);
  box(2.7,.18,.4,0,1,-2.2,paint);
  box(.75,.45,1.2,0,.92,-.45,dark);
  box(.15,.55,1.2,0,1.2,-.45,dark);
+
  for(const x of [-1.05,1.05]){
   for(const z of [-1.45,1.65]){
    const w=new THREE.Mesh(new THREE.CylinderGeometry(.42,.42,.3,24),rubber);
@@ -620,13 +878,14 @@ function makeCar(color){
    w.position.set(x,.4,z);
    w.castShadow=true;
    group.add(w);
+
    const hub=new THREE.Mesh(new THREE.CylinderGeometry(.15,.15,.32,16),dark);
    hub.rotation.z=Math.PI/2;
    hub.position.copy(w.position);
    group.add(hub);
   }
  }
- // Halo
+
  const halo=new THREE.Mesh(
   new THREE.TorusGeometry(.55,.055,8,32,Math.PI),
   new THREE.MeshStandardMaterial({color:0xb8c3d0,metalness:.8})
@@ -634,14 +893,17 @@ function makeCar(color){
  halo.rotation.z=Math.PI;
  halo.position.set(0,1.45,-.4);
  group.add(halo);
+
  return group;
 }
 
 function showGarage(){
  if(garageCar)scene.remove(garageCar);
+
  garageCar=makeCar(cars[carIndex].color);
  garageCar.position.set(0,0,0);
  scene.add(garageCar);
+
  $("garageCarName").textContent=cars[carIndex].name.toUpperCase();
 }
 
@@ -654,7 +916,9 @@ rendererLoop();
 
 function rendererLoop(){
  requestAnimationFrame(rendererLoop);
+
  if(!renderer||!scene)return;
+
  if($("lobby").style.display!=="none"&&garageCar){
   garageCar.rotation.y+=.004;
   camera.position.x=17*Math.sin(garageRotation);
@@ -662,7 +926,9 @@ function rendererLoop(){
   camera.lookAt(0,1,0);
   garageRotation+=.0008;
  }
+
  if(running&&!paused)updateRace();
+
  renderer.render(scene,camera);
 }
 
@@ -670,18 +936,22 @@ function createTrack(){
  const points=[];
  const count=600;
  const index=tracks.indexOf($("trackSelect").value);
+
  const shapes=[
   [110,72,8,12],[82,56,4,6],[105,70,6,9],[115,58,3,7],
   [90,75,12,14],[102,62,7,10],[104,72,10,5],[96,74,8,13],
   [110,66,5,8],[94,68,9,14]
  ];
+
  const s=shapes[Math.max(0,index)];
+
  for(let i=0;i<count;i++){
   const t=i/count*Math.PI*2;
   let x=Math.cos(t)*s[0]+Math.sin(t*3+s[2])*13;
   let z=Math.sin(t)*s[1]+Math.cos(t*4+s[3])*8;
   points.push(new THREE.Vector3(x,0,z));
  }
+
  return points;
 }
 
@@ -689,35 +959,43 @@ function tangentAt(i){
  return trackPoints[(i+1)%600].clone()
   .sub(trackPoints[(i+599)%600]).normalize();
 }
+
 function sideAt(i){
  const t=tangentAt(i);
  return new THREE.Vector3(-t.z,0,t.x).normalize();
 }
+
 function trackPoint(p){
  return trackPoints[((Math.floor(p)%600)+600)%600];
 }
 
 function buildCircuit(){
  trackPoints=createTrack();
+
  const verts=[],indices=[];
+
  for(let i=0;i<=600;i++){
   const p=trackPoints[i%600],s=sideAt(i%600);
   const l=p.clone().addScaledVector(s,-7);
   const r=p.clone().addScaledVector(s,7);
   verts.push(l.x,.03,l.z,r.x,.03,r.z);
  }
+
  for(let i=0;i<600;i++){
   const a=i*2,b=a+1,c=a+2,d=a+3;
   indices.push(a,b,c,b,d,c);
  }
+
  const geo=new THREE.BufferGeometry();
  geo.setAttribute("position",new THREE.Float32BufferAttribute(verts,3));
  geo.setIndex(indices);
  geo.computeVertexNormals();
+
  const road=new THREE.Mesh(
   geo,
   new THREE.MeshStandardMaterial({color:0x30343a,roughness:.9,side:THREE.DoubleSide})
  );
+
  road.receiveShadow=true;
  scene.add(road);
 
@@ -725,17 +1003,20 @@ function buildCircuit(){
   new THREE.PlaneGeometry(900,900),
   new THREE.MeshStandardMaterial({color:0x285235})
  );
+
  ground.rotation.x=-Math.PI/2;
  ground.position.y=-.12;
  scene.add(ground);
 
  for(let i=0;i<600;i+=6){
   const p=trackPoints[i],s=sideAt(i);
+
   for(const sign of [-1,1]){
    const curb=new THREE.Mesh(
     new THREE.BoxGeometry(2.4,.15,1.3),
     new THREE.MeshStandardMaterial({color:i%12===0?0xe63c42:0xf3f3f3})
    );
+
    curb.position.copy(p).addScaledVector(s,sign*7.7);
    curb.position.y=.12;
    curb.rotation.y=Math.atan2(tangentAt(i).x,tangentAt(i).z);
@@ -743,20 +1024,20 @@ function buildCircuit(){
   }
  }
 
- // Grandstands, audience and trackside structures.
  for(let i=0;i<600;i+=60){
   const p=trackPoints[i],s=sideAt(i);
+
   for(const sign of [-1,1]){
    const stand=new THREE.Mesh(
     new THREE.BoxGeometry(22,5,5),
     new THREE.MeshStandardMaterial({color:0x34445b})
    );
+
    stand.position.copy(p).addScaledVector(s,sign*22);
    stand.position.y=2.3;
    stand.rotation.y=Math.atan2(tangentAt(i).x,tangentAt(i).z);
    scene.add(stand);
 
-   // Tiny colored crowd figures.
    for(let j=0;j<90;j++){
     const fan=new THREE.Mesh(
      new THREE.BoxGeometry(.32,.55,.3),
@@ -764,54 +1045,54 @@ function buildCircuit(){
       color:[0xe74c52,0xeeeeee,0x2685d9,0xf3c64e,0x42b883][j%5]
      })
     );
+
     fan.position.set(
      stand.position.x+rand(-9,9),
      rand(3.2,5.2),
      stand.position.z+rand(-1.7,1.7)
     );
+
     scene.add(fan);
    }
   }
  }
 
- // Pit building
  const pit=new THREE.Mesh(
   new THREE.BoxGeometry(30,7,12),
   new THREE.MeshStandardMaterial({color:0x253447,metalness:.35})
  );
+
  pit.position.copy(trackPoints[0]).add(new THREE.Vector3(22,3.5,-15));
  scene.add(pit);
 
- // Trees in the far background.
  for(let i=0;i<130;i++){
   const p=trackPoints[Math.floor(rand(0,600))];
   const s=sideAt(Math.floor(rand(0,600)));
   const sign=Math.random()<.5?-1:1;
   const tree=new THREE.Group();
+
   const trunk=new THREE.Mesh(
    new THREE.CylinderGeometry(.3,.5,2,7),
    new THREE.MeshStandardMaterial({color:0x60432a})
   );
+
   trunk.position.y=1;
   tree.add(trunk);
+
   const crown=new THREE.Mesh(
    new THREE.ConeGeometry(2.4,6,8),
    new THREE.MeshStandardMaterial({color:0x17502c})
   );
+
   crown.position.y=4;
   tree.add(crown);
+
   tree.position.copy(p).addScaledVector(s,sign*rand(28,75));
   scene.add(tree);
  }
 }
 
 function clearCircuit(){
- const keep=[];
- scene.traverse(o=>{
-  if(o===player||o===garageCar)return;
-  if(o.isLight)keep.push(o);
- });
- // Rebuild scene for each race, keeping lights and camera.
  for(const child of [...scene.children]){
   if(!child.isLight)scene.remove(child);
  }
@@ -819,11 +1100,14 @@ function clearCircuit(){
 
 function startRace(mode){
  currentMode=mode;
+
  $("lobby").style.display="none";
  $("tournamentPanel").style.display="none";
  $("leaderPanel").style.display="none";
  $("raceHud").style.display="block";
+
  $("raceMessage").textContent="GET READY";
+
  running=false;
  paused=false;
  speed=0;
@@ -841,103 +1125,129 @@ function startRace(mode){
  player.position.y=.15;
 
  aiCars=[];
- const botCount=mode==="multiplayer"?Math.max(0,19-Object.keys(remoteCars).length):19;
+
+ const botCount=mode==="multiplayer"
+  ?Math.max(0,19-Object.keys(remoteCars).length)
+  :19;
+
  for(let i=0;i<botCount;i++){
   const ai=makeCar([0x2587df,0xe3e3e3,0xc93242,0x1aa56c,0xe2ad27][i%5]);
   scene.add(ai);
+
   aiCars.push({
    mesh:ai,
-   progress:600-15-i*7,
+   progress:-15-i*7,
    speed:rand(210,260),
    skill:rand(.9,1.08),
    name:driverNames[i]
   });
  }
+
  for(const id of Object.keys(remoteCars)){
   scene.add(remoteCars[id]);
  }
+
  const start=trackPoints[0];
+
  camera.position.set(start.x,2,start.z+5);
  camera.lookAt(start.x,1,start.z-30);
+
  setWeather();
  raceStart=performance.now();
  running=true;
- setTimeout(()=>{$("raceMessage").textContent="";},1600);
+
+ setTimeout(()=>{
+  $("raceMessage").textContent="";
+ },1600);
 }
 
 function setWeather(){
  const r=Math.random();
+
  if(r<.5){weather="DRY";rain=0}
  else if(r<.73){weather="LIGHT RAIN";rain=.3}
  else if(r<.9){weather="HEAVY RAIN";rain=.7}
  else {weather="CHANGEABLE";rain=.15}
+
  $("raceWeather").textContent=weather;
 }
 
 function updateRace(){
  const dt=Math.min(clock.getDelta(),.04);
  const stat=cars[carIndex];
+
  const gas=keys.KeyW||keys.ArrowUp;
  const brake=keys.KeyS||keys.ArrowDown;
  const left=keys.KeyA||keys.ArrowLeft;
  const right=keys.KeyD||keys.ArrowRight;
+
  if(gas)speed+=stat.acc*dt;
  else speed-=20*dt;
+
  if(brake)speed-=stat.acc*1.6*dt;
+
  speed=clamp(speed,0,stat.max*(1-rain*.22));
 
  const turn=(right?1:0)-(left?1:0);
  lateral+=turn*stat.turn*dt*(.5+speed/150);
  lateral=clamp(lateral,-5.7,5.7);
+
  progress+=speed*dt*.055;
 
  if(progress>=600){
   progress-=600;
   lap++;
-  if(lap>3){finishRace();return}
+
+  if(lap>3){
+   finishRace();
+   return;
+  }
  }
 
  const i=Math.floor(progress)%600;
  const center=trackPoint(progress);
  const tangent=tangentAt(i);
  const side=sideAt(i);
+
  player.position.copy(center).addScaledVector(side,lateral);
  player.position.y=.15;
+
  player.rotation.y=Math.atan2(tangent.x,tangent.z)+Math.PI;
 
  camera.position.copy(player.position)
   .add(new THREE.Vector3(0,2,0))
   .addScaledVector(tangent,-4);
+
  camera.lookAt(player.position.clone()
   .addScaledVector(tangent,28)
   .add(new THREE.Vector3(0,1,0)));
 
  for(const ai of aiCars){
   ai.progress+=dt*ai.speed*ai.skill*(1-rain*.15)*.055;
+
   const p=trackPoint(ai.progress);
   const idx=Math.floor(ai.progress)%600;
   const t=tangentAt(idx);
   const s=sideAt(idx);
   const lane=(aiCars.indexOf(ai)%3-1)*2.8;
+
   ai.mesh.position.copy(p).addScaledVector(s,lane);
   ai.mesh.position.y=.15;
   ai.mesh.rotation.y=Math.atan2(t.x,t.z)+Math.PI;
- }
-
- for(const id of Object.keys(remoteCars)){
-  // Remote car positions are updated from the multiplayer server.
  }
 
  $("raceSpeed").textContent=Math.round(speed)+" KM/H";
  $("raceLap").textContent="LAP "+lap+" / 3";
 
  const now=performance.now();
+
  if(currentMode==="multiplayer"&&now-lastSend>50){
   socket.emit("playerUpdate",{
    position:{x:player.position.x,y:player.position.y,z:player.position.z},
    rotation:player.rotation.y,
    speed:speed
   });
+
   lastSend=now;
  }
 
@@ -949,10 +1259,13 @@ function updateRacePositions(){
   name:"YOU",
   progress:(lap-1)*600+progress
  }];
+
  for(const ai of aiCars){
   list.push({name:ai.name,progress:ai.progress});
  }
+
  list.sort((a,b)=>b.progress-a.progress);
+
  $("racePositions").innerHTML="<b>RACE POSITIONS</b><br>"+list.slice(0,8).map((p,i)=>
   "<div>"+(i+1)+". "+p.name+"</div>"
  ).join("");
@@ -960,11 +1273,20 @@ function updateRacePositions(){
 
 async function finishRace(){
  running=false;
+
  const elapsed=(performance.now()-raceStart)/1000;
+
  const standings=[{name:"YOU",progress:1800+progress}];
- aiCars.forEach(ai=>standings.push({name:ai.name,progress:ai.progress}));
+
+ aiCars.forEach(ai=>standings.push({
+  name:ai.name,
+  progress:ai.progress
+ }));
+
  standings.sort((a,b)=>b.progress-a.progress);
+
  const position=standings.findIndex(x=>x.name==="YOU")+1;
+
  $("raceMessage").textContent="RACE FINISHED — P"+position;
 
  if(session){
@@ -978,18 +1300,23 @@ async function finishRace(){
      mode:currentMode
     })
    });
+
    profile.coins=result.coins;
    profile.xp=result.xp;
    profile.level=result.level;
+
    $("profileCoins").textContent=profile.coins;
    $("profileLevel").textContent=profile.level;
+
   }catch(e){
    console.error(e);
   }
  }
+
  setTimeout(()=>{
   $("raceHud").style.display="none";
   $("lobby").style.display="flex";
+  setupThree();
   showGarage();
  },3500);
 }
@@ -998,30 +1325,40 @@ function setupSocket(){
  socket.on("connect",()=>{
   $("connection").textContent="ONLINE · "+socket.id.slice(0,6);
  });
+
  socket.on("roomCreated",code=>{
   currentRoom=code;
   $("connection").textContent="ROOM CODE: "+code;
-  startRace("multiplayer");
  });
+
  socket.on("roomJoined",data=>{
   currentRoom=data.roomCode;
+
   $("connection").textContent="JOINED ROOM: "+data.roomCode;
+
   data.players.forEach(p=>{
    if(p.id!==socket.id)addRemoteCar(p.id);
   });
+
   startRace("multiplayer");
  });
+
  socket.on("roomError",msg=>alert(msg));
+
  socket.on("playerJoined",p=>addRemoteCar(p.id));
+
  socket.on("playerLeft",id=>{
   if(remoteCars[id]){
    scene.remove(remoteCars[id]);
    delete remoteCars[id];
   }
  });
+
  socket.on("playerUpdate",data=>{
   const c=remoteCars[data.id];
+
   if(!c||!data.position)return;
+
   c.position.set(data.position.x,data.position.y,data.position.z);
   c.rotation.y=data.rotation;
  });
@@ -1029,16 +1366,23 @@ function setupSocket(){
 
 function addRemoteCar(id){
  if(remoteCars[id])return;
+
  remoteCars[id]=makeCar(0x2493ff);
+
  if(scene)scene.add(remoteCars[id]);
 }
 
 $("singleBtn").onclick=()=>startRace("singleplayer");
+
 $("multiBtn").onclick=()=>{
  const room=prompt("Vul een kamercode in of laat leeg om een nieuwe kamer te maken:");
  const playerName=profile?.username||"Racer";
+
  if(room&&room.trim()){
-  socket.emit("joinRoom",{roomCode:room.trim().toUpperCase(),playerName});
+  socket.emit("joinRoom",{
+   roomCode:room.trim().toUpperCase(),
+   playerName
+  });
  }else{
   socket.emit("createRoom",{playerName});
  }
@@ -1047,30 +1391,46 @@ $("multiBtn").onclick=()=>{
 $("tournamentBtn").onclick=async()=>{
  $("lobby").style.display="none";
  $("tournamentPanel").style.display="block";
+
  try{
   const tournaments=await fetch("/api/tournaments").then(r=>r.json());
+
   $("tournamentList").innerHTML="";
+
   if(!tournaments.length){
    $("tournamentList").textContent="Er zijn nog geen toernooien aangemaakt.";
   }
+
   tournaments.forEach(t=>{
    const card=document.createElement("div");
    card.className="tournamentCard";
+
    const start=new Date(t.starts_at).toLocaleString();
    const end=new Date(t.ends_at).toLocaleString();
+
    card.innerHTML="<h3></h3><p></p><p></p><p></p><button>JOIN TOURNAMENT</button>";
+
    card.querySelector("h3").textContent=t.name;
    card.querySelectorAll("p")[0].textContent="Circuit: "+t.track;
    card.querySelectorAll("p")[1].textContent="Start: "+start;
    card.querySelectorAll("p")[2].textContent="Einde: "+end;
+
    card.querySelector("button").onclick=async()=>{
     try{
-     await api("/api/tournaments/"+t.id+"/join",{method:"POST",body:"{}"});
+     await api("/api/tournaments/"+t.id+"/join",{
+      method:"POST",
+      body:"{}"
+     });
+
      alert("Je bent ingeschreven!");
-    }catch(e){alert(e.message)}
+    }catch(e){
+     alert(e.message);
+    }
    };
+
    $("tournamentList").appendChild(card);
   });
+
  }catch(e){
   $("tournamentList").textContent="Kon toernooien niet laden: "+e.message;
  }
@@ -1079,14 +1439,20 @@ $("tournamentBtn").onclick=async()=>{
 $("leaderBtn").onclick=async()=>{
  $("lobby").style.display="none";
  $("leaderPanel").style.display="block";
+
  try{
   const rows=await fetch("/api/leaderboard").then(r=>r.json());
+
   $("leaderList").innerHTML="";
+
   rows.forEach((p,i)=>{
    const row=document.createElement("p");
+
    row.textContent=(i+1)+". "+p.username+" — LEVEL "+p.level+" — "+p.coins+" SC";
+
    $("leaderList").appendChild(row);
   });
+
  }catch(e){
   $("leaderList").textContent="Leaderboard niet beschikbaar.";
  }
@@ -1096,6 +1462,7 @@ $("closeTournaments").onclick=()=>{
  $("tournamentPanel").style.display="none";
  $("lobby").style.display="flex";
 };
+
 $("closeLeaderboard").onclick=()=>{
  $("leaderPanel").style.display="none";
  $("lobby").style.display="flex";
@@ -1103,11 +1470,13 @@ $("closeLeaderboard").onclick=()=>{
 
 addEventListener("keydown",e=>{
  keys[e.code]=true;
+
  if(e.code==="Escape"&&running){
   paused=!paused;
   $("raceMessage").textContent=paused?"PAUSED":"";
  }
 });
+
 addEventListener("keyup",e=>keys[e.code]=false);
 
 rendererLoop();
@@ -1115,6 +1484,7 @@ init();
 
 addEventListener("resize",()=>{
  if(!camera||!renderer)return;
+
  camera.aspect=innerWidth/innerHeight;
  camera.updateProjectionMatrix();
  renderer.setSize(innerWidth,innerHeight);
@@ -1131,29 +1501,36 @@ const rooms = new Map();
 io.on("connection", socket => {
  socket.on("createRoom", data => {
   const code = Math.random().toString(36).slice(2, 8).toUpperCase();
+
   rooms.set(code, new Set());
+
   joinRoom(socket, code, data?.playerName);
   socket.emit("roomCreated", code);
  });
 
  socket.on("joinRoom", data => {
   const code = String(data?.roomCode || "").toUpperCase();
+
   if (!rooms.has(code)) {
    socket.emit("roomError", "Deze kamer bestaat niet.");
    return;
   }
+
   if (rooms.get(code).size >= 20) {
    socket.emit("roomError", "Deze kamer is vol.");
    return;
   }
+
   joinRoom(socket, code, data?.playerName);
  });
 
  socket.on("playerUpdate", data => {
   const code = socket.data.roomCode;
+
   if (!code || !rooms.has(code) || !data?.position) return;
 
   const p = data.position;
+
   if (![p.x,p.y,p.z,data.rotation,data.speed].every(Number.isFinite)) return;
 
   socket.to(code).emit("playerUpdate", {
@@ -1166,24 +1543,37 @@ io.on("connection", socket => {
 
  socket.on("disconnect", () => {
   const code = socket.data.roomCode;
+
   if (!code || !rooms.has(code)) return;
+
   rooms.get(code).delete(socket.id);
   socket.to(code).emit("playerLeft", socket.id);
+
   if (rooms.get(code).size === 0) rooms.delete(code);
  });
 });
 
 function joinRoom(socket, code, name) {
  const room = rooms.get(code);
+
  if (!room) return;
+
  socket.join(code);
  socket.data.roomCode = code;
  room.add(socket.id);
+
  socket.emit("roomJoined", {
   roomCode: code,
-  players: [...room].map(id => ({id, name: id === socket.id ? name : "Racer"}))
+  players: [...room].map(id => ({
+   id,
+   name: id === socket.id ? name : "Racer"
+  }))
  });
- socket.to(code).emit("playerJoined", {id:socket.id,name:name || "Racer"});
+
+ socket.to(code).emit("playerJoined", {
+  id:socket.id,
+  name:name || "Racer"
+ });
 }
 
 server.listen(PORT, "0.0.0.0", () => {
