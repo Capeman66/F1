@@ -314,7 +314,7 @@ app.get("/api/profile", requireDatabase, authenticate, async (req, res) => {
 
 app.post("/api/results", requireDatabase, authenticate, async (req, res) => {
   try {
-    const body = req.body || [];
+    const body = req.body || {};
 
     const allowedTracks = [
       "Spa-Francorchamps", "Zolder", "Silverstone", "Monza",
@@ -447,7 +447,7 @@ app.post(
     }
 
     const now = Date.now();
-        const starts = new Date(tournament.starts_at).getTime();
+    const starts = new Date(tournament.starts_at).getTime();
     const ends = new Date(tournament.ends_at).getTime();
 
     if (now > ends) {
@@ -488,7 +488,7 @@ app.get("/api/tournaments/:id/standings", requireDatabase, async (req, res) => {
 /* ---------------- GAME WEBSITE ---------------- */
 
 app.get("/", (req, res) => {
-res.send(String.raw`<!DOCTYPE html>
+res.send(String.raw\`<!DOCTYPE html>
 <html lang="nl">
 <head>
 <meta charset="UTF-8">
@@ -566,6 +566,8 @@ input,select{padding:12px;background:#1c2b40;color:white;border:1px solid #40516
 @keyframes trailerZoom{from{opacity:0;transform:scale(.82) translateY(25px)}to{opacity:1;transform:scale(1) translateY(0)}}
 @media(max-width:600px){#introTrailer .trailerDrivers span{padding:7px 9px;font-size:11px}#introTrailer .trailerSkip{right:12px;bottom:12px}}
 
+#startLights i{display:block;width:22px;height:22px;border-radius:50%;background:#3a1115;border:2px solid #777}
+#startLights.lit i{background:#ed303b;box-shadow:0 0 15px #f22}
 @media(max-width:650px){.logo{font-size:39px}#lobbyContent{padding:14px}#profile{top:auto;bottom:10px;right:10px}#racePositions{width:140px}}
 </style>
 </head>
@@ -576,9 +578,9 @@ input,select{padding:12px;background:#1c2b40;color:white;border:1px solid #40516
 
 <div id="introTrailer" aria-label="GRIDLINE GP seizoenintro">
  <div class="trailerContent">
-  <div class="trailerKicker">WELCOME TO THE GRID</div>
+  <div class="trailerKicker">A NEW ERA OF RACING</div>
   <div class="trailerTitle">GRIDLINE <span>GP</span></div>
-  <div class="trailerSub" id="trailerHeadline">THE NEW RACING SEASON STARTS NOW</div>
+  <div class="trailerSub" id="trailerHeadline">LIGHTS OUT. RACE ON.</div>
   <div class="trailerLine"></div>
   <div class="trailerSub" id="trailerCircuit">SPA-FRANCORCHAMPS · BELGIUM</div>
   <div class="trailerDrivers">
@@ -591,7 +593,6 @@ input,select{padding:12px;background:#1c2b40;color:white;border:1px solid #40516
  </div>
  <button class="trailerSkip" id="skipTrailer">SKIP INTRO »</button>
 </div>
-
 
 <div id="login">
  <div class="panel" id="loginBox">
@@ -647,7 +648,19 @@ input,select{padding:12px;background:#1c2b40;color:white;border:1px solid #40516
  <button id="cameraToggle">CAMERA: COCKPIT (C)</button>
  <div id="raceHelp">W / ↑ GAS · S / ↓ BRAKE · A / D STEER · C CAMERA · ESC PAUSE</div>
  <div id="raceMessage"></div>
+ <div id="startLights" style="position:absolute;top:24%;left:50%;transform:translateX(-50%);display:none;gap:12px;background:#111;padding:12px 20px;border-radius:12px"><i></i><i></i><i></i><i></i><i></i></div>
+ <div id="damageHud" style="position:absolute;bottom:85px;left:20px;font-size:13px">CAR CONDITION: 100%</div>
  <div id="racePositions"></div>
+</div>
+
+<div id="pausePanel" style="display:none;position:fixed;inset:0;z-index:30;background:#030812eF;align-items:center;justify-content:center;pointer-events:auto">
+ <div class="panel" style="width:min(420px,92vw);text-align:center">
+  <div class="kicker">RACE CONTROL</div><h1>PAUSED</h1><p class="subtitle">De race staat stil.</p>
+  <button id="resumeRace" class="menuButton primary">RESUME RACE</button>
+  <button id="pauseSettings" class="menuButton">SETTINGS / KEYBINDS</button>
+  <button id="leaveRace" class="menuButton">LEAVE RACE</button>
+  <div id="pauseSettingsText" class="small" style="display:none;text-align:left;line-height:2">W / ↑ : GAS<br>S / ↓ : REM<br>A / ← en D / → : STUREN<br>SPACE : HANDREM<br>C : CAMERA WISSELEN<br>ESC : PAUZE / HERVATTEN</div>
+ </div>
 </div>
 
 <div id="tournamentPanel">
@@ -688,6 +701,8 @@ let trackPoints=[],raceStart=0,lastSend=0,rain=0,weather="DRY";
 let garageRotation=0,dragging=false,lastMouseX=0;
 let cameraMode="cockpit",gear=1,steerAngle=0;
 let animationStarted=false;
+let damage=0,retired=false,countdownActive=false,qualifying=false,qualifyingBest=Infinity,qualifyingStart=0,qualifyingDone=false;
+let startLights=0,gridReady=false;
 let socket=io();
 
 const cars=[
@@ -947,7 +962,7 @@ function setupThree(){
  for(const side of [-1,1]){
   block(1.1,1.25,74,side*52,.45,-1,mat(0xd4d8dc));
   for(let z=-35;z<34;z+=4)block(1.18,1.3,1.5,side*52,.48,z,z%8?white:red);
-    for(let z=-35;z<=35;z+=3){block(.12,3,.12,side*49,1.5,z,mat(0x34404b));}
+  for(let z=-35;z<=35;z+=3){block(.12,3,.12,side*49,1.5,z,mat(0x34404b));}
   block(.12,.12,74,side*49,3,-1,mat(0x34404b));
  }
  // Grandstand aan de overkant van de pitstraat.
@@ -1309,6 +1324,7 @@ function startRace(mode){
  $("tournamentPanel").style.display="none";
  $("leaderPanel").style.display="none";
  $("raceHud").style.display="block";
+ $("pausePanel").style.display="none";
 
  $("raceMessage").textContent="GET READY";
  running=false;
@@ -1317,6 +1333,10 @@ function startRace(mode){
  progress=0;
  lateral=0;
  lap=1;
+ damage=0;retired=false;countdownActive=true;qualifying=(mode==="qualifying");qualifyingBest=Infinity;qualifyingStart=0;qualifyingDone=false;
+ $("damageHud").textContent="CAR CONDITION: 100%";
+ $("startLights").style.display="flex";
+ $("startLights").classList.remove("lit");
  gear=1;
  steerAngle=0;
  cameraMode="cockpit";
@@ -1328,8 +1348,10 @@ function startRace(mode){
 
  player=makeCar(cars[carIndex].color);
  scene.add(player);
- player.position.copy(trackPoints[0]);
+ const startT=tangentAt(0),startS=sideAt(0);
+ player.position.copy(trackPoints[0]).addScaledVector(startS,-3.2);
  player.position.y=trackPoints[0].y+.15;
+ player.rotation.y=Math.atan2(startT.x,startT.z)+Math.PI;
 
  aiCars=[];
 
@@ -1342,7 +1364,9 @@ function startRace(mode){
   scene.add(ai);
   aiCars.push({
    mesh:ai,
-   progress:-15-i*7,
+   gridSide:(i%2===0?1:-1),
+   gridRow:Math.floor(i/2)+1,
+   progress:-(Math.floor(i/2)+1)*8,
    speed:rand(210,260),
    skill:rand(.9,1.08),
    name:driverNames[i]
@@ -1360,10 +1384,22 @@ function startRace(mode){
  setWeather();
  raceStart=performance.now();
  running=true;
+ beginStartingLights();
+}
 
- setTimeout(()=>{
-  if(running)$("raceMessage").textContent="";
- },1600);
+function beginStartingLights(){
+ countdownActive=true;speed=0;
+ $("raceMessage").textContent=qualifying?"QUALIFYING — SET YOUR FASTEST LAP":"GET READY";
+ const lights=$("startLights");lights.style.display="flex";lights.classList.add("lit");
+ const bulbs=[...lights.querySelectorAll("i")];
+ bulbs.forEach(b=>b.style.background="#3a1115");
+ let n=0;
+ const tick=()=>{
+  if(!running)return;
+  if(n<5){bulbs[n].style.background="#ed303b";bulbs[n].style.boxShadow="0 0 15px #f22";n++;setTimeout(tick,520);}
+  else{setTimeout(()=>{bulbs.forEach(b=>{b.style.background="#16b96b";b.style.boxShadow="0 0 16px #16b96b";});$("raceMessage").textContent="GO!";countdownActive=false;qualifyingStart=performance.now();setTimeout(()=>{lights.style.display="none";if(running)$("raceMessage").textContent="";},850);},650);}
+ };
+ setTimeout(tick,350);
 }
 
 function setWeather(){
@@ -1378,7 +1414,7 @@ function setWeather(){
 function updateRace(dt){
  const stat=cars[carIndex];
  const gas=keys.KeyW||keys.ArrowUp;
- const brake=keys.KeyS||keys.ArrowDown;
+ const brake=keys.KeyS||keys.ArrowDown||keys.Space;
  const left=keys.KeyA||keys.ArrowLeft;
  const right=keys.KeyD||keys.ArrowRight;
 
@@ -1386,21 +1422,27 @@ function updateRace(dt){
  else speed-=20*dt;
  if(brake)speed-=stat.acc*1.6*dt;
 
- speed=clamp(speed,0,stat.max*(1-rain*.22));
+ speed=clamp(speed,0,stat.max*(1-rain*.22)*(1-damage*.006));
+ if(keys.Space)speed=Math.max(0,speed- stat.acc*2.8*dt);
 
  const turn=(right?1:0)-(left?1:0);
  lateral+=turn*stat.turn*dt*(.5+speed/150);
  lateral=clamp(lateral,-5.7,5.7);
 
+ if(countdownActive)return;
  progress+=speed*dt*.055;
 
  if(progress>=600){
   progress-=600;
   lap++;
-    if(lap>3){
-   finishRace();
+  if(qualifying&&!qualifyingDone){
+   qualifyingBest=(performance.now()-qualifyingStart)/1000;qualifyingDone=true;qualifying=false;
+   $("raceMessage").textContent="QUALIFYING COMPLETE — "+qualifyingBest.toFixed(3)+"s · STARTING GRID P1";
+   progress=0;lap=1;speed=0;damage=0;
+   setTimeout(()=>{if(running){aiCars.forEach((a,i)=>a.progress=-(Math.floor(i/2)+1)*8);beginStartingLights();}},2200);
    return;
   }
+  if(lap>3){finishRace();return;}
  }
 
  const i=Math.floor(progress)%600;
@@ -1413,6 +1455,17 @@ function updateRace(dt){
  player.rotation.y=Math.atan2(tangent.x,tangent.z)+Math.PI;
  steerAngle=THREE.MathUtils.damp(steerAngle,turn*.34,7,dt);
  player.rotation.z=THREE.MathUtils.damp(player.rotation.z,-turn*.045,5,dt);
+
+ // Contact with another car causes visible damage and reduced performance.
+ for(const ai of aiCars){
+  if(player.position.distanceTo(ai.mesh.position)<2.35&&speed>35){
+   damage=Math.min(100,damage+dt*24);
+   speed=Math.max(0,speed-dt*85);
+   ai.speed=Math.max(90,ai.speed-dt*22);
+  }
+ }
+ if(damage>=100&&!retired){retired=true;speed=0;$("raceMessage").textContent="CAR RETIRED — SEVERE DAMAGE";setTimeout(()=>finishRace(),1800);}
+ $("damageHud").textContent="CAR CONDITION: "+Math.max(0,Math.round(100-damage))+"%";
 
  // Cockpit is the default view. C or the button switches to a chase camera.
  const cockpitPosition=player.position.clone()
@@ -1437,7 +1490,7 @@ function updateRace(dt){
   const idx=Math.floor(ai.progress)%600;
   const t=tangentAt(idx);
   const s=sideAt(idx);
-  const lane=(aiCars.indexOf(ai)%3-1)*2.8;
+  const lane=ai.gridSide*3.1;
 
   ai.mesh.position.copy(p).addScaledVector(s,lane);
   ai.mesh.position.y=p.y+.15;
@@ -1486,7 +1539,7 @@ async function finishRace(){
  const position=standings.findIndex(x=>x.name==="YOU")+1;
  $("raceMessage").textContent="RACE FINISHED — P"+position;
 
- if(session){
+ if(session&&!qualifying){
   try{
    const result=await api("/api/results",{
     method:"POST",
@@ -1523,13 +1576,6 @@ function toggleRaceCamera(){
  $("cameraToggle").textContent=cameraMode==="cockpit"?"CAMERA: COCKPIT (C)":"CAMERA: CHASE (C)";
 }
 $("cameraToggle").onclick=toggleRaceCamera;
-addEventListener("keydown",e=>{
- if(e.code==="KeyC"&&!e.repeat)toggleRaceCamera();
- if(e.code==="Escape"&&running){
-  paused=!paused;
-  $("raceMessage").textContent=paused?"PAUSED — PRESS ESC TO RESUME":"";
- }
-});
 
 /* ---------------- MULTIPLAYER ---------------- */
 
@@ -1629,7 +1675,7 @@ $("tournamentBtn").onclick=async()=>{
       method:"POST",
       body:"{}"
      });
-     alert("Je bent ingeschreven!");
+     alert("Je bent ingeschreven! De kwalificatie wordt gereden vóór de toernooi-race.");
     }catch(error){
      alert(error.message);
     }
@@ -1682,14 +1728,18 @@ $("closeLeaderboard").onclick=()=>{
 
 addEventListener("keydown",e=>{
  keys[e.code]=true;
-
- if(e.code==="Escape"&&running){
+ if(e.code==="KeyC"&&!e.repeat)toggleRaceCamera();
+ if(e.code==="Escape"&&running&&!e.repeat){
   paused=!paused;
-  $("raceMessage").textContent=paused?"PAUSED":"";
+  $("pausePanel").style.display=paused?"flex":"none";
+  $("raceMessage").textContent=paused?"":"";
  }
 });
 
 addEventListener("keyup",e=>keys[e.code]=false);
+$("resumeRace").onclick=()=>{paused=false;$("pausePanel").style.display="none";};
+$("pauseSettings").onclick=()=>{const t=$("pauseSettingsText");t.style.display=t.style.display==="none"?"block":"none";};
+$("leaveRace").onclick=()=>{running=false;paused=false;$("pausePanel").style.display="none";$("raceHud").style.display="none";$("lobby").style.display="flex";setupThree();showGarage();};
 
 addEventListener("resize",()=>{
  if(!camera||!renderer)return;
@@ -1702,7 +1752,7 @@ rendererLoop();
 init();
 </script>
 </body>
-</html>`);
+</html>\`);
 });
 
 /* ---------------- MULTIPLAYER SERVER ---------------- */
@@ -1749,18 +1799,34 @@ io.on("connection", socket => {
   });
  });
 
+ socket.on("leaveRoom",()=>{
+  removeFromRoom(socket);
+ });
+
  socket.on("disconnect",()=>{
-  const code=socket.data.roomCode;
-  if(!code||!rooms.has(code))return;
-
-  rooms.get(code).delete(socket.id);
-  socket.to(code).emit("playerLeft",socket.id);
-
-  if(rooms.get(code).size===0)rooms.delete(code);
+  removeFromRoom(socket);
  });
 });
 
+function removeFromRoom(socket){
+ const code=socket.data.roomCode;
+ if(!code||!rooms.has(code)){
+  socket.data.roomCode=null;
+  return;
+ }
+
+ const room=rooms.get(code);
+ room.delete(socket.id);
+ socket.to(code).emit("playerLeft",socket.id);
+ socket.leave(code);
+ socket.data.roomCode=null;
+
+ if(room.size===0)rooms.delete(code);
+}
+
 function joinRoom(socket,code,name){
+ // Prevent a socket from remaining in an earlier room.
+ removeFromRoom(socket);
  const room=rooms.get(code);
  if(!room)return;
 
